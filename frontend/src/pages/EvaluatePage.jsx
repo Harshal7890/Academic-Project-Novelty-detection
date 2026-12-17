@@ -104,14 +104,12 @@ export function EvaluatePage({
     }
   };
 
-  // Evaluate candidate proposal via POST /api/score (does NOT save)
+  // Evaluate candidate proposal via POST /api/score using Two-Tier Hybrid Architecture
   const handleScoreProposal = async () => {
     setEvalLoading(true);
     setEvalError(null);
     setSaveError(null);
     setSaveSuccess(null);
-
-    const activeMode = ACTIVE_SCORING_MODE;
 
     // Payload strips helper flags
     const payload = {
@@ -127,7 +125,7 @@ export function EvaluatePage({
     };
 
     try {
-      const report = await scoreProposal(payload, activeMode);
+      const report = await scoreProposal(payload, 'tuned_hybrid');
       setEvaluationReport(report);
       setScoredFormData({ ...payload });
       setIsDirtyAfterScoring(false);

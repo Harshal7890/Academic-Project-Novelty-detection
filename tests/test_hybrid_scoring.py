@@ -189,12 +189,13 @@ class TestPhase4HybridScoring:
         case = CASES_BY_ID["CASE_C_STRONG_PARAPHRASE"]
         target_id = case["target_ref_id"]
 
-        # Run under hybrid mode with top_k=100 (rank recovers from 258/600 down to 69)
+        # Run under hybrid mode with top_k=100 across full corpus (rank recovers from 258/600 down to 69)
         hyb_report = hybrid_service.score_proposal(
             case["proposal"],
             top_k=100,
             scoring_mode="hybrid",
             hybrid_alpha=0.50,
+            candidate_limit=600,
             exclude_self=False
         )
         retrieved_ids = [m["historical_project_id"] for m in hyb_report["top_matches"]]

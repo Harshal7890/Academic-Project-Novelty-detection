@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Sparkles, RotateCcw, FileText, AlertCircle, CheckCircle2, BookOpen, Cpu, SlidersHorizontal, Check, UploadCloud, FileUp, X } from 'lucide-react';
+import { Sparkles, RotateCcw, AlertCircle, BookOpen, SlidersHorizontal, UploadCloud, FileUp, X } from 'lucide-react';
 import { Card } from '../ui/Card';
 import { Button } from '../ui/Button';
 import { Alert } from '../ui/Alert';
@@ -176,6 +176,9 @@ export function ProposalForm({
               <Badge variant="indigo" size="sm" dot>
                 8-Section Proposal Input
               </Badge>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                Two-Tier Hybrid Architecture (Top 50 Shortlist &bull; α=0.60)
+              </span>
               {formData._isSample && (
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/20 text-amber-300 border border-amber-400/30">
                   Demo Sample Preloaded
@@ -234,14 +237,14 @@ export function ProposalForm({
         </div>
       </Card>
 
-      {/* Active Scoring Engine Banner (Single Best Model) */}
+      {/* Active Scoring Engine Banner (Two-Tier Hybrid Architecture) */}
       <div className="bg-white rounded-xl border border-slate-200/90 px-4 py-3 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
           <SlidersHorizontal className="w-4 h-4 text-indigo-600 shrink-0" />
           <div className="text-xs text-slate-700">
-            <strong className="font-semibold text-slate-900">Active Engine: Tuned Hybrid (α=0.60)</strong>
+            <strong className="font-semibold text-slate-900">Active Engine: Two-Tier Tuned Hybrid (α=0.60)</strong>
             <span className="text-slate-500 ml-1.5">
-              — Every proposal is evaluated automatically across both 60% Lexical TF-IDF and 40% Dense Semantic (all-MiniLM-L6-v2) channels.
+              — Shortlists top 50 lexical candidates via TF-IDF, then scores across both 60% Lexical and 40% Dense Semantic (all-MiniLM-L6-v2) channels.
             </span>
           </div>
         </div>
@@ -249,7 +252,6 @@ export function ProposalForm({
           Calibrated Best Model
         </Badge>
       </div>
-
       {/* Dirty Warning if scored and edited */}
       {hasScored && isDirtyAfterScoring && (
         <Alert variant="warning" title="Proposal Modified Since Last Evaluation">

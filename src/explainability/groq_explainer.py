@@ -24,7 +24,12 @@ from datetime import datetime
 # Optional dotenv loading if .env file exists
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    from pathlib import Path
+    _ROOT_ENV = Path(__file__).resolve().parent.parent.parent / ".env"
+    if _ROOT_ENV.exists():
+        load_dotenv(dotenv_path=_ROOT_ENV)
+    else:
+        load_dotenv()
 except ImportError:
     pass
 
@@ -345,9 +350,24 @@ class GroqExplainer:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.post(GROQ_API_URL, json=payload, headers=headers)
 
+                # Graceful fallback if requested model is decommissioned or not found
+                if (
+                    response.status_code == 404
+                    or (
+                        response.status_code == 400
+                        and ("model" in response.text.lower() or "decommissioned" in response.text.lower())
+                    )
+                ) and payload.get("model") != "qwen/qwen3.8-27b":
+                    payload["model"] = "qwen/qwen3.8-27b"
+                    if model is None or model == self.model:
+                        self.model = "qwen/qwen3.8-27b"
+                    response = await client.post(GROQ_API_URL, json=payload, headers=headers)
+
                 if response.status_code in (401, 403):
                     raise GroqAPIError(
-                        "Authentication failed with Groq API. Please verify GROQ_API_KEY.",
+                        "Authentication failed with Groq API (HTTP 401: Invalid API Key). "
+                        "Your GROQ_API_KEY in the .env file is either invalid, revoked, or expired. "
+                        "Please obtain a new free key from https://console.groq.com/keys and update GROQ_API_KEY in .env.",
                         status_code=401,
                     )
                 if response.status_code == 429:
