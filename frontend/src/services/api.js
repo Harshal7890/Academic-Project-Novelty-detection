@@ -1,14 +1,18 @@
 /**
  * Centralized API client for Academic Project Novelty Detection.
- * Integrates with FastAPI backend endpoints:
- * - GET  /api/health
- * - POST /api/score
- * - POST /api/save
- * - GET  /api/proposals
- * - GET  /api/proposals/{project_id}
+ * Integrates with FastAPI backend endpoints and attaches Clerk Bearer JWTs.
  */
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
+
+let authTokenProvider = null;
+
+/**
+ * Register a Clerk token getter (e.g. `() => getToken()`) for authenticated API calls.
+ */
+export function setAuthTokenProvider(providerFn) {
+  authTokenProvider = providerFn;
+}
 
 class ApiError extends Error {
   constructor(message, status, details = null) {
@@ -17,6 +21,32 @@ class ApiError extends Error {
     this.status = status;
     this.details = details;
   }
+}
+
+/**
+ * Perform fetch with optional Clerk Bearer token attached.
+ */
+async function authFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
+
+  if (typeof authTokenProvider === 'function') {
+    try {
+      const token = await authTokenProvider();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    } catch {
+      // Proceed without token; backend will return 401 if required
+    }
+  }
+
+  return fetch(url, {
+    ...options,
+    headers,
+  });
 }
 
 /**
@@ -33,7 +63,6 @@ async function handleResponse(response) {
         if (typeof data.detail === 'string') {
           errorMessage = data.detail;
         } else if (Array.isArray(data.detail)) {
-          // Pydantic validation error array
           errorMessage = data.detail.map(err => {
             const field = err.loc ? err.loc.join('.') : 'field';
             return `${field}: ${err.msg}`;
@@ -47,6 +76,10 @@ async function handleResponse(response) {
       // Body wasn't JSON or could not be parsed
     }
 
+    if (response.status === 401) {
+      errorMessage = errorMessage || 'Authentication required or session expired. Please sign in again.';
+    }
+
     throw new ApiError(errorMessage, response.status, details);
   }
 
@@ -58,11 +91,8 @@ async function handleResponse(response) {
  */
 export async function getHealth() {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/health`, {
+    const res = await authFetch(`${API_BASE_URL}/api/health`, {
       method: 'GET',
-      headers: {
-        'Accept': 'application/json',
-      },
     });
     return await handleResponse(res);
   } catch (err) {
@@ -85,11 +115,10 @@ export async function scoreProposal(proposalData, mode = 'tuned_hybrid', alpha =
     if (alpha !== null && alpha !== undefined) params.append('alpha', alpha);
     const queryString = params.toString() ? `?${params.toString()}` : '';
 
-    const res = await fetch(`${API_BASE_URL}/api/score${queryString}`, {
+    const res = await authFetch(`${API_BASE_URL}/api/score${queryString}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Accept': 'application/json',
       },
       body: JSON.stringify(proposalData),
     });
@@ -107,11 +136,10 @@ export async function scoreProposal(proposalData, mode = 'tuned_hybrid', alpha =
  */
 export async function saveProposal(proposal, evaluationReport) {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/save`, {
+    const res = await authFetch(`${API_BASE_URL}/api/save`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Accept': 'application/json',
       },
       body: JSON.stringify({
         proposal,
@@ -126,17 +154,14 @@ export async function saveProposal(proposal, evaluationReport) {
 }
 
 /**
- * Fetch paginated list of submitted proposals.
+ * Fetch paginated list of submitted proposals for the signed-in user.
  * @param {number} limit
  * @param {number} offset
  */
 export async function getProposals(limit = 20, offset = 0) {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/proposals?limit=${limit}&offset=${offset}`, {
+    const res = await authFetch(`${API_BASE_URL}/api/proposals?limit=${limit}&offset=${offset}`, {
       method: 'GET',
-      headers: {
-        'Accept': 'application/json',
-      },
     });
     return await handleResponse(res);
   } catch (err) {
@@ -152,11 +177,8 @@ export async function getProposals(limit = 20, offset = 0) {
 export async function getProposalById(projectId) {
   try {
     const encodedId = encodeURIComponent(projectId);
-    const res = await fetch(`${API_BASE_URL}/api/proposals/${encodedId}`, {
+    const res = await authFetch(`${API_BASE_URL}/api/proposals/${encodedId}`, {
       method: 'GET',
-      headers: {
-        'Accept': 'application/json',
-      },
     });
     return await handleResponse(res);
   } catch (err) {
@@ -167,20 +189,13 @@ export async function getProposalById(projectId) {
 
 /**
  * Request an on-demand Groq AI explanation for an evaluated proposal.
- * IMPORTANT: Groq is ONLY called upon explicit user button click.
- * It is NEVER called during ordinary scoring or page load.
- *
- * @param {Object} proposalData - 8-section proposal data
- * @param {Object} evaluationReport - Report returned by scoreProposal
- * @param {boolean} forceRegenerate - Whether to bypass cache and regenerate
  */
 export async function generateAIExplanation(proposalData, evaluationReport, forceRegenerate = false) {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/explain`, {
+    const res = await authFetch(`${API_BASE_URL}/api/explain`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Accept': 'application/json',
       },
       body: JSON.stringify({
         proposal: proposalData,
@@ -195,3 +210,22 @@ export async function generateAIExplanation(proposalData, evaluationReport, forc
   }
 }
 
+/**
+ * Upload a PDF proposal and extract the 8 canonical sections via POST /api/parse-pdf.
+ * @param {File} file - PDF file object (max 10 MB)
+ */
+export async function parseProposalPdf(file) {
+  try {
+    const formData = new FormData();
+    formData.append('file', file);
+
+    const res = await authFetch(`${API_BASE_URL}/api/parse-pdf`, {
+      method: 'POST',
+      body: formData,
+    });
+    return await handleResponse(res);
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError('Network error while parsing PDF proposal.', 0);
+  }
+}

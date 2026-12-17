@@ -189,12 +189,13 @@ class TestPhase4HybridScoring:
         case = CASES_BY_ID["CASE_C_STRONG_PARAPHRASE"]
         target_id = case["target_ref_id"]
 
-        # Run under hybrid mode with top_k=100 (rank recovers from 258/600 down to 69)
+        # Run under hybrid mode with top_k=100 across full corpus (rank recovers from 258/600 down to 69)
         hyb_report = hybrid_service.score_proposal(
             case["proposal"],
             top_k=100,
             scoring_mode="hybrid",
             hybrid_alpha=0.50,
+            candidate_limit=600,
             exclude_self=False
         )
         retrieved_ids = [m["historical_project_id"] for m in hyb_report["top_matches"]]
@@ -256,11 +257,11 @@ class TestPhase4HybridScoring:
         assert health_data["status"] == "healthy"
         assert "active_scoring_mode" in health_data
 
-        # Default POST /api/score (tfidf mode)
+        # Default POST /api/score (tuned_hybrid mode)
         r_default = api_client.post("/api/score", json=proposal)
         assert r_default.status_code == 200
         data_default = r_default.json()
-        assert data_default["scoring_mode"] == "tfidf"
+        assert data_default["scoring_mode"] == "tuned_hybrid"
         assert len(data_default["top_matches"]) == 5
 
         # Hybrid POST /api/score?mode=hybrid&alpha=0.5

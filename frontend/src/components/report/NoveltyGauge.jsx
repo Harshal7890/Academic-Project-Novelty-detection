@@ -68,9 +68,8 @@ export function NoveltyGauge({ percentage, tier }) {
 
         <p className="text-xs text-slate-300 leading-relaxed max-w-xl">
           Estimated relative to 600 peer projects in the baseline reference corpus. A score of{' '}
-          <strong className="text-white">{clamped.toFixed(1)}%</strong> indicates that the
-          maximum learned multi-section similarity to any existing historical work is{' '}
-          <strong className="text-white font-mono">{((100 - clamped) / 100).toFixed(3)}</strong>.
+          <strong className="text-white">{clamped.toFixed(1)}%</strong> reflects your proposal&apos;s
+          overall originality across all eight academic sections compared to existing historical work.
         </p>
       </div>
     </div>

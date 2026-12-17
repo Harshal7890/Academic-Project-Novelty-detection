@@ -34,7 +34,7 @@ export function CorpusStatusCard({ healthData, onEvaluateClick }) {
             </span>
             <span className="flex items-center gap-1.5">
               <Cpu className="w-4 h-4 text-purple-400" />
-              Additive Ridge Model & TF-IDF
+              Tuned Hybrid (60% TF-IDF + 40% Dense Semantic)
             </span>
           </div>
         </div>

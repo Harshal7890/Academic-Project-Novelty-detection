@@ -480,5 +480,164 @@ class TestXAIExplainer(unittest.TestCase):
         top_match = rep["top_matches"][0]
         self.assertIn("not causal explanations", top_match["disclaimers"]["model_attribution"].lower())
 
+    def test_hyphenated_preservation_phrase_merging_and_grouped_snippets(self):
+        """
+        Verify hyphenated compounds stay intact (no cross-hyphen 'time crop' fragments),
+        adjacent matched n-grams merge into one contiguous phrase with combined contributions,
+        subsumed unigrams are removed, and snippet windows are grouped without duplicates.
+        """
+        corpus = pd.DataFrame([
+            {
+                "project_id": "SYN-HYPHEN-001",
+                "project_title": "Real-Time Crop Disease Detection Using Mobile Devices",
+                "domain": "AgriTech",
+                "abstract": "We build a privacy-preserving federated system for real-time crop disease detection in field imagery.",
+                "problem_statement": "Delayed blight diagnosis reduces harvest yield.",
+                "objectives": "Deliver real-time crop disease detection on edge hardware.",
+                "proposed_methodology": "Preprocess leaf photos and run quantized inference.",
+                "dataset": "PlantVillage crop leaf benchmark.",
+                "algorithm_model": "CNN",
+                "technology_tools": "PyTorch, Python."
+            },
+            {
+                "project_id": "SYN-HYPHEN-002",
+                "project_title": "Unrelated Financial Fraud Detection",
+                "domain": "FinTech",
+                "abstract": "Credit card transaction anomaly scoring with gradient boosted trees.",
+                "problem_statement": "Card fraud causes losses.",
+                "objectives": "Detect fraud.",
+                "proposed_methodology": "Train XGBoost.",
+                "dataset": "European card dataset.",
+                "algorithm_model": "XGBoost",
+                "technology_tools": "Scikit-learn, Python."
+            },
+        ])
+        ext = SectionTFIDFExtractor(section_cols=SECTION_COLUMNS, ngram_range=(1, 2), stop_words="english")
+        ext.fit_transform_projects(corpus)
+        # Confirm hyphenated tokens are preserved in vocabulary and cross-hyphen 'time crop' is absent
+        title_vocab = ext.vectorizers["title"].vocabulary_
+        self.assertIn("real-time", title_vocab)
+        self.assertNotIn("time crop", title_vocab)
+
+        dummy_model = {"coefficients": {f: 0.5 for f in FEATURE_NAMES}, "intercept": 0.0}
+        exp = NoveltyExplainer(tfidf_extractor=ext, model=dummy_model, projects_df=corpus)
+
+        candidate = {
+            "project_title": "Real-Time Crop Disease Detection for Rural Farmers",
+            "domain": "AgriTech",
+            "abstract": "A privacy-preserving architecture enabling real-time crop disease detection on smartphones.",
+            "problem_statement": "Slow manual field inspection.",
+            "objectives": "Provide real-time crop disease detection.",
+            "proposed_methodology": "Quantized neural inference.",
+            "dataset": "PlantVillage leaf images.",
+            "algorithm_model": "Convolutional Neural Network",
+            "technology_tools": "PyTorch, CUDA."
+        }
+        pair = exp.explain_pair(candidate, corpus.iloc[0])
+
+        # 1. Title merged phrase should combine 'real-time', 'crop', 'disease', 'detection' into one phrase
+        ev_title = pair["section_evidence"]["title"]
+        self.assertEqual(ev_title["match_type"], "lexical")
+        merged_labels = [m["term"].lower() for m in ev_title["merged_terms"]]
+        self.assertIn("real-time crop disease detection", merged_labels)
+        # Subsumed unigrams/sub-bigrams must be removed
+        for subsumed in ("crop", "disease", "detection", "crop disease", "disease detection"):
+            self.assertNotIn(subsumed, merged_labels)
+
+        # 2. Snippets should be grouped into a single unique candidate/historical pair with highlight spans
+        self.assertEqual(len(ev_title["snippets"]), 1)
+        snip_group = ev_title["snippets"][0]
+        self.assertGreaterEqual(len(snip_group["candidate_highlights"]), 1)
+        hl = snip_group["candidate_highlights"][0]
+        self.assertEqual(snip_group["candidate_snippet"][hl["start"]:hl["end"]], hl["text"])
+
+        # 3. Synonym match in Algorithm: Convolutional Neural Network <-> CNN
+        ev_algo = pair["section_evidence"]["algorithm"]
+        self.assertEqual(ev_algo["match_type"], "lexical")
+        self.assertTrue(any("cnn" in m["term"].lower() for m in ev_algo["merged_terms"]))
+        self.assertEqual(ev_algo["candidate_text"], "Convolutional Neural Network")
+        self.assertEqual(ev_algo["historical_text"], "CNN")
+
+    def test_semantic_fallback_and_raw_texts_for_all_sections(self):
+        """
+        Verify Semantic Evidence Fallback triggers when lexical overlap is 0 and semantic > 0,
+        and raw candidate_text / historical_text are always populated across all 8 sections.
+        """
+        class _FakeDenseModel:
+            def encode(self, texts, convert_to_numpy=True, normalize_embeddings=True):
+                vecs = []
+                for t in texts:
+                    tl = t.lower()
+                    if "neural" in tl or "transformer" in tl or "attention" in tl:
+                        v = np.array([0.9, 0.4, 0.0], dtype=np.float32)
+                    else:
+                        v = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+                    v = v / np.linalg.norm(v)
+                    vecs.append(v)
+                return np.vstack(vecs)
+
+        class _FakeDenseExtractor:
+            def __init__(self):
+                self.model = _FakeDenseModel()
+                self.project_to_index = {"SYN-SEM-001": 0}
+                self.embeddings = {
+                    sec: np.array([[0.9, 0.4, 0.0]], dtype=np.float32) / np.linalg.norm([0.9, 0.4, 0.0])
+                    for sec in SECTION_COLUMNS.keys()
+                }
+
+            def _lazy_load_model(self):
+                return self.model
+
+        corpus = pd.DataFrame([
+            {
+                "project_id": "SYN-SEM-001",
+                "project_title": "Neural Attention Framework",
+                "domain": "NLP",
+                "abstract": "Transformer encoders process sequences.",
+                "problem_statement": "Static embeddings lack context.",
+                "objectives": "Improve contextual representations.",
+                "proposed_methodology": "Apply multi-head self-attention layers.",
+                "dataset": "WikiText corpus.",
+                "algorithm_model": "Transformer self-attention architecture.",
+                "technology_tools": "PyTorch."
+            }
+        ])
+        ext = SectionTFIDFExtractor(section_cols=SECTION_COLUMNS, ngram_range=(1, 2), stop_words="english")
+        ext.fit_transform_projects(corpus)
+        dummy_model = {"coefficients": {f: 0.5 for f in FEATURE_NAMES}, "intercept": 0.0}
+        exp = NoveltyExplainer(
+            tfidf_extractor=ext,
+            model=dummy_model,
+            projects_df=corpus,
+            dense_extractor=_FakeDenseExtractor(),
+            scoring_mode="tuned_hybrid",
+            hybrid_alpha=0.60,
+        )
+
+        # Algorithm has 0 lexical overlap ('Neural Attention' vs 'Transformer self-attention'), positive semantic
+        candidate = {
+            "project_title": "Quantum Optics Simulator",
+            "abstract": "Photon entanglement simulation.",
+            "problem_statement": "Decoherence modeling.",
+            "objectives": "Simulate qubits.",
+            "proposed_methodology": "Unrelated physics solver.",
+            "dataset": "Custom quantum traces.",
+            "algorithm_model": "Neural attention mechanism.",
+            "technology_tools": "Qiskit."
+        }
+        pair = exp.explain_pair(candidate, corpus.iloc[0], scoring_mode="tuned_hybrid", hybrid_alpha=0.60)
+        ev_algo = pair["section_evidence"]["algorithm"]
+        self.assertEqual(ev_algo["match_type"], "semantic")
+        self.assertEqual(len(ev_algo["snippets"]), 1)
+        self.assertEqual(ev_algo["snippets"][0]["match_type"], "semantic")
+        self.assertGreater(ev_algo["snippets"][0]["semantic_score"], 0.5)
+
+        # Every single one of the 8 sections must always carry raw candidate_text and historical_text
+        for sec, ev in pair["section_evidence"].items():
+            self.assertIn("candidate_text", ev)
+            self.assertIn("historical_text", ev)
+            self.assertTrue(len(ev["candidate_text"]) > 0)
+            self.assertTrue(len(ev["historical_text"]) > 0)
+
 if __name__ == "__main__":
     unittest.main()

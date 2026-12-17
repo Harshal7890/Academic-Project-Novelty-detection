@@ -24,6 +24,7 @@ Tests:
 import unittest
 from fastapi.testclient import TestClient
 
+from src.api.auth import ClerkUser, get_current_user
 from src.api.main import app, get_db
 from src.api.service import get_novelty_service
 from src.storage.db import DatabaseManager
@@ -38,9 +39,11 @@ class TestFastAPIBackend(unittest.TestCase):
         cls.client = TestClient(app)
 
     def setUp(self):
-        """Set up an isolated in-memory database for each test."""
+        """Set up an isolated in-memory database and mock Clerk user for each test."""
         self.test_db = DatabaseManager(":memory:")
+        self.test_user = ClerkUser(user_id="test_user_api", email="api@test.edu", name="API Tester")
         app.dependency_overrides[get_db] = lambda: self.test_db
+        app.dependency_overrides[get_current_user] = lambda: self.test_user
 
         self.valid_proposal = {
             "project_title": "Federated Learning for Privacy-Preserving Medical Diagnostics",
