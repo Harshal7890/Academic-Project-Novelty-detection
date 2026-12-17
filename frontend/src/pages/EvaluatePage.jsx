@@ -18,13 +18,15 @@ const INITIAL_FORM = {
   _isSample: false,
 };
 
+const ACTIVE_SCORING_MODE = 'tuned_hybrid';
+
 export function EvaluatePage({
   onViewProposalDetails,
   onProposalSaved,
 }) {
   const [activeSubTab, setActiveSubTab] = useState('input'); // 'input' | 'report'
   const [formData, setFormData] = useState(INITIAL_FORM);
-  const [scoringMode, setScoringMode] = useState('tfidf'); // 'tfidf' | 'hybrid' | 'tuned_hybrid'
+  const [pdfStatus, setPdfStatus] = useState(null);
   const [scoredFormData, setScoredFormData] = useState(null); // snapshot of form when scored
   const [evaluationReport, setEvaluationReport] = useState(null);
   const [isDirtyAfterScoring, setIsDirtyAfterScoring] = useState(false);
@@ -53,6 +55,7 @@ export function EvaluatePage({
   const handleReset = () => {
     if (window.confirm('Reset all proposal fields? Any unsaved evaluation results will be cleared.')) {
       setFormData(INITIAL_FORM);
+      setPdfStatus(null);
       setScoredFormData(null);
       setEvaluationReport(null);
       setIsDirtyAfterScoring(false);
@@ -68,14 +71,33 @@ export function EvaluatePage({
       ...sampleData,
       _isSample: true,
     });
+    setPdfStatus(null);
     if (evaluationReport) {
       setIsDirtyAfterScoring(true);
       setSaveSuccess(null);
     }
   };
 
-  const handleModeChange = (newMode) => {
-    setScoringMode(newMode);
+  const handleApplyParsedPdf = (sections, parsedMeta = null) => {
+    if (!sections || !parsedMeta) {
+      setFormData(INITIAL_FORM);
+      setPdfStatus(null);
+      return;
+    }
+    setFormData((prev) => ({
+      ...prev,
+      project_title: sections.project_title || '',
+      domain: (sections.domain || '').trim() || 'General',
+      abstract: sections.abstract || '',
+      problem_statement: sections.problem_statement || '',
+      objectives: sections.objectives || '',
+      proposed_methodology: sections.proposed_methodology || '',
+      dataset: sections.dataset || '',
+      algorithm_model: sections.algorithm_model || '',
+      technology_tools: sections.technology_tools || '',
+      _isSample: false,
+    }));
+    setPdfStatus(parsedMeta);
     if (evaluationReport) {
       setIsDirtyAfterScoring(true);
       setSaveSuccess(null);
@@ -83,13 +105,13 @@ export function EvaluatePage({
   };
 
   // Evaluate candidate proposal via POST /api/score (does NOT save)
-  const handleScoreProposal = async (overrideMode = null) => {
+  const handleScoreProposal = async () => {
     setEvalLoading(true);
     setEvalError(null);
     setSaveError(null);
     setSaveSuccess(null);
 
-    const activeMode = overrideMode || scoringMode;
+    const activeMode = ACTIVE_SCORING_MODE;
 
     // Payload strips helper flags
     const payload = {
@@ -191,11 +213,11 @@ export function EvaluatePage({
       {activeSubTab === 'input' && (
         <ProposalForm
           formData={formData}
-          scoringMode={scoringMode}
-          onModeChange={handleModeChange}
+          pdfStatus={pdfStatus}
           onChange={handleFieldChange}
           onReset={handleReset}
           onLoadSample={handleLoadSample}
+          onApplyParsedPdf={handleApplyParsedPdf}
           onSubmit={handleScoreProposal}
           loading={evalLoading}
           error={evalError}
@@ -215,7 +237,7 @@ export function EvaluatePage({
           saveError={saveError}
           isDirtyAfterScoring={isDirtyAfterScoring}
           onViewInHistory={onViewProposalDetails}
-          onReevaluate={handleScoreProposal}
+          onReevaluate={() => handleScoreProposal()}
         />
       )}
     </div>

@@ -18,7 +18,8 @@ class TestScientificReliabilityAudit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.service = get_novelty_service()
-        cls.explainer = cls.service.explainer
+        # This audit specifically benchmarks the legacy TF-IDF Ridge baseline model
+        cls.explainer = cls.service.get_explainer_for_mode("tfidf")
         cls.projects_df = cls.explainer.projects_df
         
         # Base historical project SYN-0001

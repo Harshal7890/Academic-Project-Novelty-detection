@@ -256,11 +256,11 @@ class TestPhase4HybridScoring:
         assert health_data["status"] == "healthy"
         assert "active_scoring_mode" in health_data
 
-        # Default POST /api/score (tfidf mode)
+        # Default POST /api/score (tuned_hybrid mode)
         r_default = api_client.post("/api/score", json=proposal)
         assert r_default.status_code == 200
         data_default = r_default.json()
-        assert data_default["scoring_mode"] == "tfidf"
+        assert data_default["scoring_mode"] == "tuned_hybrid"
         assert len(data_default["top_matches"]) == 5
 
         # Hybrid POST /api/score?mode=hybrid&alpha=0.5

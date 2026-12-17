@@ -110,9 +110,9 @@ export function ProposalDetailModal({ projectId, isOpen, onClose }) {
               </div>
               <div className="h-8 w-px bg-slate-700" />
               <div className="text-center">
-                <div className="text-[10px] uppercase font-bold text-slate-400">Max Similarity</div>
-                <div className="text-lg font-black font-mono text-white">
-                  {formatScore(proposal.max_similarity_score)}
+                <div className="text-[10px] uppercase font-bold text-slate-400">Match Similarity</div>
+                <div className="text-lg font-black text-white">
+                  {formatPercent(Math.max(0, Math.min(100, 100 - (proposal.novelty_score_pct ?? 0))))}
                 </div>
               </div>
             </div>

@@ -2,7 +2,7 @@
 Pydantic schemas for the Academic Project Novelty Detection API.
 """
 
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -53,6 +53,39 @@ class HealthResponse(BaseModel):
     message: str = Field(..., description="Status summary distinguishing reference corpus from user submissions")
 
 
+class TextSpanItem(BaseModel):
+    start: int
+    end: int
+    text: str
+
+
+class HighlightSpanItem(BaseModel):
+    start: int
+    end: int
+    text: str
+    term: str
+    contribution: float
+    match_type: Literal["lexical", "synonym", "semantic"] = "lexical"
+
+
+class MergedTermItem(BaseModel):
+    term: str
+    contribution: float
+    match_type: Literal["lexical", "synonym", "semantic"] = "lexical"
+    candidate_spans: List[TextSpanItem] = Field(default_factory=list)
+    historical_spans: List[TextSpanItem] = Field(default_factory=list)
+
+
+class SnippetGroupItem(BaseModel):
+    candidate_snippet: str
+    historical_snippet: str
+    match_type: Literal["lexical", "semantic"] = "lexical"
+    semantic_score: Optional[float] = None
+    terms: List[str] = Field(default_factory=list)
+    candidate_highlights: List[HighlightSpanItem] = Field(default_factory=list)
+    historical_highlights: List[HighlightSpanItem] = Field(default_factory=list)
+
+
 class TermEvidenceItem(BaseModel):
     term: str
     term_cosine_contribution: float
@@ -66,6 +99,11 @@ class SectionEvidenceItem(BaseModel):
     signed_contribution: float
     shared_terms_count: int
     shared_terms: List[TermEvidenceItem] = Field(default_factory=list)
+    candidate_text: str = ""
+    historical_text: str = ""
+    match_type: Literal["lexical", "semantic", "none"] = "none"
+    merged_terms: List[MergedTermItem] = Field(default_factory=list)
+    snippets: List[SnippetGroupItem] = Field(default_factory=list)
     message: Optional[str] = None
 
 
@@ -290,4 +328,39 @@ class ExplainProposalResponse(BaseModel):
     cached: bool = Field(False, description="Whether this response was served from memory cache")
     created_at: str = Field(..., description="ISO timestamp of explanation generation")
     explanation: GroqExplanation = Field(..., description="Structured 9-part explanation")
+
+
+# ============================================================================
+# Section-Wise PDF Proposal Parsing Schemas
+# ============================================================================
+
+class ParsedProposalSections(BaseModel):
+    """Canonical 8 academic proposal sections (plus optional domain) extracted from an uploaded PDF."""
+    project_title: str = Field("", description="Extracted project title")
+    domain: str = Field("", description="Extracted academic domain or research area")
+    abstract: str = Field("", description="Extracted project abstract")
+    problem_statement: str = Field("", description="Extracted problem statement")
+    objectives: str = Field("", description="Extracted project objectives")
+    proposed_methodology: str = Field("", description="Extracted proposed methodology")
+    dataset: str = Field("", description="Extracted dataset and benchmarks")
+    algorithm_model: str = Field("", description="Extracted algorithms and models")
+    technology_tools: str = Field("", description="Extracted technologies and tools")
+
+
+class ParsePDFResponse(BaseModel):
+    """Structured response returned by POST /api/parse-pdf."""
+    sections: ParsedProposalSections = Field(..., description="Extracted 8 canonical proposal fields")
+    extraction_method: Literal["heuristic", "hybrid_llm"] = Field(
+        ...,
+        description="Extraction strategy used ('heuristic' or 'hybrid_llm')",
+    )
+    missing_sections: List[str] = Field(
+        default_factory=list,
+        description="Canonical section keys that were empty and require manual review",
+    )
+    extracted_count: int = Field(..., description="Number of non-empty canonical sections extracted")
+    total_sections: int = Field(8, description="Total number of canonical proposal sections")
+    filename: Optional[str] = Field(None, description="Original uploaded PDF filename")
+    model_used: Optional[str] = Field(None, description="Groq model used when hybrid_llm fallback ran")
+    warning: Optional[str] = Field(None, description="Optional non-fatal warning message")
 

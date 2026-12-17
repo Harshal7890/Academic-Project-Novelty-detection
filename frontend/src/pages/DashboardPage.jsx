@@ -56,8 +56,8 @@ export function DashboardPage({
 
         <StatCard
           title="Evaluation Pipeline"
-          value="TF-IDF + Ridge"
-          subtitle="8 sections & XAI evidence"
+          value="Tuned Hybrid"
+          subtitle="60% TF-IDF + 40% Dense Semantic"
           icon={Sparkles}
           color="indigo"
         />

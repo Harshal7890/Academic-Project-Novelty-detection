@@ -70,6 +70,162 @@ def is_informative_term(term: str) -> bool:
         return False
     return True
 
+# Common bidirectional technical acronym / synonym clusters for short technical sections
+TECHNICAL_SYNONYM_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("cnn", "convolutional neural network", "convolutional neural networks", "convnet"),
+    ("ml", "machine learning"),
+    ("dl", "deep learning"),
+    ("iot", "internet of things"),
+    ("nlp", "natural language processing"),
+    ("rl", "reinforcement learning"),
+    ("rnn", "recurrent neural network", "recurrent neural networks"),
+    ("lstm", "long short-term memory"),
+    ("gan", "generative adversarial network", "generative adversarial networks"),
+    ("svm", "support vector machine", "support vector machines"),
+    ("knn", "k-nearest neighbors", "k nearest neighbors"),
+    ("llm", "large language model", "large language models"),
+    ("rag", "retrieval-augmented generation", "retrieval augmented generation"),
+    ("xai", "explainable ai", "explainable artificial intelligence"),
+    ("fedavg", "federated averaging"),
+    ("ann", "artificial neural network", "artificial neural networks"),
+    ("ppo", "proximal policy optimization"),
+    ("dqn", "deep q-learning", "deep q-network"),
+)
+
+_HYPHEN_COMPOUND_RE = re.compile(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b")
+_SENTENCE_UNIT_RE = re.compile(r"[^.!?\n;]+(?:[.!?]+|$)")
+
+
+def _find_whole_spans(text: str, phrase: str) -> List[Tuple[int, int]]:
+    """
+    Find all character offset spans (start, end) where `phrase` matches with whole-word
+    AND non-hyphen boundary guards, preventing fragments like 'time' inside 'real-time'.
+    """
+    if not text or not phrase:
+        return []
+    pattern = re.compile(rf"(?<![\w-]){re.escape(phrase)}(?![\w-])", re.IGNORECASE)
+    return [m.span() for m in pattern.finditer(text)]
+
+
+def _compute_snapped_window(text: str, target_start: int, target_end: int, window: int = 90) -> Tuple[int, int]:
+    """Compute word-boundary-snapped character bounds [start, end) around a target span."""
+    n = len(text)
+    if n <= 220:
+        return 0, n
+
+    raw_start = max(0, target_start - window)
+    raw_end = min(n, target_end + window)
+
+    if raw_start <= 0:
+        start = 0
+    else:
+        space_before = max((i for i in range(raw_start - 1, -1, -1) if text[i].isspace()), default=-1)
+        space_after = next((i for i in range(raw_start, target_start) if text[i].isspace()), -1)
+        if space_after != -1 and (space_after - raw_start <= 15):
+            start = space_after + 1
+        elif space_before != -1:
+            start = space_before + 1
+        elif space_after != -1:
+            start = space_after + 1
+        else:
+            start = 0
+
+    if raw_end >= n:
+        end = n
+    else:
+        space_after = next((i for i in range(raw_end, n) if text[i].isspace()), -1)
+        space_before = max((i for i in range(raw_end - 1, target_end - 1, -1) if text[i].isspace()), default=-1)
+        if space_after != -1 and (space_after - raw_end <= 15):
+            end = space_after
+        elif space_before != -1:
+            end = space_before
+        elif space_after != -1:
+            end = space_after
+        else:
+            end = n
+
+    return start, end
+
+
+def _format_window_snippet(text: str, win_start: int, win_end: int) -> Tuple[str, int, int]:
+    """Slice text for [win_start, win_end), adding ellipses only when clipped."""
+    raw_slice = text[win_start:win_end].strip()
+    if not raw_slice:
+        return "", win_start, win_end
+    body_start = text.find(raw_slice, max(0, win_start - 5))
+    if body_start == -1:
+        body_start = text.find(raw_slice)
+    body_end = body_start + len(raw_slice)
+    prefix = "..." if body_start > 0 else ""
+    suffix = "..." if body_end < len(text) else ""
+    return prefix + raw_slice + suffix, body_start, len(prefix)
+
+
+def _split_semantic_units(text: str) -> List[Tuple[int, int, str]]:
+    """Split text into non-empty sentence/clause units with exact character offsets."""
+    units: List[Tuple[int, int, str]] = []
+    for match in _SENTENCE_UNIT_RE.finditer(text):
+        raw = match.group(0)
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        leading = len(raw) - len(raw.lstrip())
+        start = match.start() + leading
+        end = start + len(stripped)
+        units.append((start, end, stripped))
+    if not units and text.strip():
+        s = text.strip()
+        idx = text.find(s)
+        units.append((idx, idx + len(s), s))
+    return units
+
+
+def _merge_contiguous_span_clusters(text: str, span_records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Merge overlapping or space/hyphen-adjacent matched spans into contiguous phrases.
+    Deduplicates constituent TF-IDF contributions per cluster.
+    """
+    if not span_records:
+        return []
+
+    sorted_recs = sorted(span_records, key=lambda r: (r["start"], -(r["end"] - r["start"])))
+    clusters: List[Dict[str, Any]] = []
+
+    for rec in sorted_recs:
+        if not clusters:
+            clusters.append({
+                "start": rec["start"],
+                "end": rec["end"],
+                "term_weights": {rec["term_key"]: rec["contribution"]},
+                "match_type": rec["match_type"],
+            })
+            continue
+
+        prev = clusters[-1]
+        gap = text[prev["end"]:rec["start"]] if rec["start"] >= prev["end"] else ""
+        is_overlapping = rec["start"] <= prev["end"]
+        is_adjacent = bool(gap) and bool(re.fullmatch(r"[\s\-]+", gap))
+
+        if (is_overlapping or is_adjacent) and prev["match_type"] == rec["match_type"]:
+            prev["end"] = max(prev["end"], rec["end"])
+            prev["term_weights"][rec["term_key"]] = max(
+                prev["term_weights"].get(rec["term_key"], 0.0),
+                rec["contribution"],
+            )
+        else:
+            clusters.append({
+                "start": rec["start"],
+                "end": rec["end"],
+                "term_weights": {rec["term_key"]: rec["contribution"]},
+                "match_type": rec["match_type"],
+            })
+
+    for cl in clusters:
+        cl["text"] = text[cl["start"]:cl["end"]]
+        cl["contribution"] = round(sum(cl["term_weights"].values()), 5)
+    return clusters
+
+
 def extract_snippet(text: str, term: str, window: int = 45) -> str:
     """
     Extract a concise snippet from source text centered around the search term.
@@ -242,6 +398,473 @@ class NoveltyExplainer:
         if len(self.coef_) != len(self.feature_names):
             raise ValueError(f"Coefficient dimension mismatch: expected {len(self.feature_names)}, got {len(self.coef_)}")
 
+    def _collect_lexical_and_synonym_matches(
+        self,
+        sec_name: str,
+        text_cand_str: str,
+        text_hist_str: str,
+        top_n: int = 5,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Collect matched TF-IDF n-grams, hyphenated compounds, and acronym/synonym matches,
+        merge adjacent/overlapping spans into contiguous phrases, and eliminate subsumed unigrams.
+        Returns (merged_terms, legacy_shared_terms, snippet_groups).
+        """
+        vec: Optional[TfidfVectorizer] = self.tfidf_extractor.vectorizers.get(sec_name)
+        overlap_weights: Dict[str, float] = {}
+
+        if vec is not None:
+            v_cand = vec.transform([text_cand_str]).tocsr()
+            v_hist = vec.transform([text_hist_str]).tocsr()
+            overlap = v_cand.multiply(v_hist).tocoo()
+            inv_vocab = {idx: term for term, idx in vec.vocabulary_.items()}
+            for col_idx, val in zip(overlap.col, overlap.data):
+                term = inv_vocab.get(col_idx)
+                if term and float(val) > 1e-6 and is_informative_term(term):
+                    overlap_weights[term.lower()] = float(val)
+
+        # Recover hyphenated compounds present in both texts (prevents split artifacts like 'time crop')
+        cand_hyphens = {m.group(0).lower() for m in _HYPHEN_COMPOUND_RE.finditer(text_cand_str)}
+        hist_hyphens = {m.group(0).lower() for m in _HYPHEN_COMPOUND_RE.finditer(text_hist_str)}
+        for compound in cand_hyphens & hist_hyphens:
+            if not is_informative_term(compound):
+                continue
+            if compound not in overlap_weights:
+                part_sum = sum(overlap_weights.get(p, 0.0) for p in compound.split("-"))
+                overlap_weights[compound] = max(part_sum, 0.0001)
+
+        cand_spans: List[Dict[str, Any]] = []
+        hist_spans: List[Dict[str, Any]] = []
+        matched_term_keys: set[str] = set()
+
+        for term_lower, contrib in overlap_weights.items():
+            c_locs = _find_whole_spans(text_cand_str, term_lower)
+            h_locs = _find_whole_spans(text_hist_str, term_lower)
+            if not c_locs or not h_locs:
+                continue
+            matched_term_keys.add(term_lower)
+            for s, e in c_locs:
+                cand_spans.append({
+                    "start": s,
+                    "end": e,
+                    "term_key": term_lower,
+                    "contribution": contrib,
+                    "match_type": "lexical",
+                })
+            for s, e in h_locs:
+                hist_spans.append({
+                    "start": s,
+                    "end": e,
+                    "term_key": term_lower,
+                    "contribution": contrib,
+                    "match_type": "lexical",
+                })
+
+        # Synonym / acronym matching (e.g. CNN <-> Convolutional Neural Network)
+        synonym_entries: List[Dict[str, Any]] = []
+        for group in TECHNICAL_SYNONYM_GROUPS:
+            cand_hits: List[Tuple[str, List[Tuple[int, int]]]] = []
+            hist_hits: List[Tuple[str, List[Tuple[int, int]]]] = []
+            for variant in group:
+                c_locs = _find_whole_spans(text_cand_str, variant)
+                h_locs = _find_whole_spans(text_hist_str, variant)
+                if c_locs:
+                    cand_hits.append((variant, c_locs))
+                if h_locs:
+                    hist_hits.append((variant, h_locs))
+
+            if not cand_hits or not hist_hits:
+                continue
+
+            # Skip if already matched as an exact term
+            if any(v in matched_term_keys for v, _ in cand_hits if any(v == hv for hv, _ in hist_hits)):
+                continue
+
+            c_var, c_locs = max(cand_hits, key=lambda x: len(x[0]))
+            h_var, h_locs = max(hist_hits, key=lambda x: len(x[0]))
+            if c_var == h_var:
+                # Same surface variant in both texts but wasn't in TF-IDF vocabulary (e.g. short section vocab)
+                overlap_weights[c_var] = max(overlap_weights.get(c_var, 0.0), 0.0001)
+                matched_term_keys.add(c_var)
+                for s, e in c_locs:
+                    cand_spans.append({
+                        "start": s, "end": e, "term_key": c_var,
+                        "contribution": overlap_weights[c_var], "match_type": "lexical",
+                    })
+                for s, e in h_locs:
+                    hist_spans.append({
+                        "start": s, "end": e, "term_key": c_var,
+                        "contribution": overlap_weights[c_var], "match_type": "lexical",
+                    })
+            else:
+                c_surface = text_cand_str[c_locs[0][0]:c_locs[0][1]]
+                h_surface = text_hist_str[h_locs[0][0]:h_locs[0][1]]
+                synonym_entries.append({
+                    "term": f"{c_surface} ↔ {h_surface}",
+                    "contribution": 0.0,
+                    "match_type": "synonym",
+                    "candidate_spans": [{"start": s, "end": e, "text": text_cand_str[s:e]} for s, e in c_locs],
+                    "historical_spans": [{"start": s, "end": e, "text": text_hist_str[s:e]} for s, e in h_locs],
+                })
+
+        # Merge contiguous / overlapping spans in both texts
+        cand_clusters = _merge_contiguous_span_clusters(text_cand_str, cand_spans)
+        hist_clusters = _merge_contiguous_span_clusters(text_hist_str, hist_spans)
+
+        merged_terms: List[Dict[str, Any]] = []
+        legacy_shared_terms: List[Dict[str, Any]] = []
+        seen_merged_lower: set[str] = set()
+
+        # Track multi-word merged cluster texts to filter subsumed standalone unigrams
+        multiword_phrases_lower: List[str] = [
+            cl["text"].lower()
+            for cl in cand_clusters
+            if len(cl["text"].split()) > 1
+        ]
+
+        # Align candidate clusters against historical text
+        for cl in cand_clusters:
+            phrase = cl["text"]
+            phrase_lower = phrase.lower()
+
+            # Skip standalone unigram if it only duplicates part of a larger merged phrase
+            if len(phrase.split()) == 1 and any(
+                re.search(rf"(?<![\w-]){re.escape(phrase_lower)}(?![\w-])", mw)
+                for mw in multiword_phrases_lower
+            ):
+                # Keep only if this unigram also exists outside multiword clusters in both texts
+                # (already included inside its own cluster if separate)
+                continue
+
+            if phrase_lower in seen_merged_lower:
+                continue
+
+            h_exact_locs = _find_whole_spans(text_hist_str, phrase_lower)
+            if h_exact_locs:
+                seen_merged_lower.add(phrase_lower)
+                c_all_locs = _find_whole_spans(text_cand_str, phrase_lower)
+                merged_terms.append({
+                    "term": phrase,
+                    "contribution": cl["contribution"],
+                    "match_type": "lexical",
+                    "candidate_spans": [{"start": s, "end": e, "text": text_cand_str[s:e]} for s, e in c_all_locs],
+                    "historical_spans": [{"start": s, "end": e, "text": text_hist_str[s:e]} for s, e in h_exact_locs],
+                })
+                c_snip = extract_snippet(text_cand_str, phrase)
+                h_snip = extract_snippet(text_hist_str, phrase)
+                if c_snip and h_snip and verify_snippet(c_snip, text_cand_str, phrase) and verify_snippet(h_snip, text_hist_str, phrase):
+                    legacy_shared_terms.append({
+                        "term": phrase,
+                        "term_cosine_contribution": cl["contribution"],
+                        "candidate_snippet": c_snip,
+                        "historical_snippet": h_snip,
+                    })
+            else:
+                # Candidate merged phrase spans non-contiguous pieces in historical text
+                keys = set(cl["term_weights"].keys())
+                matching_h_clusters = [
+                    hc for hc in hist_clusters if keys & set(hc["term_weights"].keys())
+                ]
+                if matching_h_clusters:
+                    seen_merged_lower.add(phrase_lower)
+                    merged_terms.append({
+                        "term": phrase,
+                        "contribution": cl["contribution"],
+                        "match_type": "lexical",
+                        "candidate_spans": [{"start": cl["start"], "end": cl["end"], "text": phrase}],
+                        "historical_spans": [
+                            {"start": hc["start"], "end": hc["end"], "text": hc["text"]}
+                            for hc in matching_h_clusters
+                        ],
+                    })
+                    for hc in matching_h_clusters:
+                        h_phrase = hc["text"]
+                        if _find_whole_spans(text_cand_str, h_phrase.lower()):
+                            c_snip = extract_snippet(text_cand_str, h_phrase)
+                            h_snip = extract_snippet(text_hist_str, h_phrase)
+                            if c_snip and h_snip and verify_snippet(c_snip, text_cand_str, h_phrase) and verify_snippet(h_snip, text_hist_str, h_phrase):
+                                legacy_shared_terms.append({
+                                    "term": h_phrase,
+                                    "term_cosine_contribution": hc["contribution"],
+                                    "candidate_snippet": c_snip,
+                                    "historical_snippet": h_snip,
+                                })
+
+        # Add synonym entries
+        for syn in synonym_entries:
+            merged_terms.append(syn)
+
+        merged_terms.sort(key=lambda x: x["contribution"], reverse=True)
+        legacy_shared_terms.sort(key=lambda x: x["term_cosine_contribution"], reverse=True)
+
+        # Deduplicate legacy_shared_terms by lowercased term
+        dedup_legacy: List[Dict[str, Any]] = []
+        seen_leg: set[str] = set()
+        for item in legacy_shared_terms:
+            tl = item["term"].lower()
+            if tl not in seen_leg:
+                seen_leg.add(tl)
+                dedup_legacy.append(item)
+
+        top_merged = merged_terms[:top_n]
+        snippet_groups = self._build_grouped_snippets(
+            text_cand_str=text_cand_str,
+            text_hist_str=text_hist_str,
+            merged_terms=top_merged,
+            match_type="lexical",
+        )
+        return top_merged, dedup_legacy[:top_n], snippet_groups
+
+    def _build_grouped_snippets(
+        self,
+        text_cand_str: str,
+        text_hist_str: str,
+        merged_terms: List[Dict[str, Any]],
+        match_type: str = "lexical",
+        semantic_score: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Group all highlight spans into unique non-overlapping snippet windows so each
+        Candidate <-> Historical text pair is returned once instead of per-term duplicates.
+        """
+        if not merged_terms:
+            return []
+
+        def _collect_windows(text: str, span_key: str) -> List[Tuple[int, int, List[Dict[str, Any]]]]:
+            raw_wins: List[Tuple[int, int, Dict[str, Any]]] = []
+            for mt in merged_terms:
+                for sp in mt.get(span_key, []):
+                    ws, we = _compute_snapped_window(text, sp["start"], sp["end"], window=90)
+                    raw_wins.append((
+                        ws,
+                        we,
+                        {
+                            "start": sp["start"],
+                            "end": sp["end"],
+                            "text": sp["text"],
+                            "term": mt["term"],
+                            "contribution": mt["contribution"],
+                            "match_type": mt["match_type"],
+                        },
+                    ))
+            if not raw_wins:
+                return []
+            raw_wins.sort(key=lambda x: (x[0], x[1]))
+            grouped: List[Tuple[int, int, List[Dict[str, Any]]]] = []
+            for ws, we, hl in raw_wins:
+                if grouped and ws <= grouped[-1][1] + 40:
+                    prev_ws, prev_we, prev_hls = grouped[-1]
+                    prev_hls.append(hl)
+                    grouped[-1] = (prev_ws, max(prev_we, we), prev_hls)
+                else:
+                    grouped.append((ws, we, [hl]))
+            return grouped
+
+        cand_wins = _collect_windows(text_cand_str, "candidate_spans")
+        hist_wins = _collect_windows(text_hist_str, "historical_spans")
+        if not cand_wins or not hist_wins:
+            return []
+
+        snippet_groups: List[Dict[str, Any]] = []
+        # Pair each candidate window with the historical window sharing the most matched terms
+        for c_ws, c_we, c_hls in cand_wins:
+            c_terms = {h["term"] for h in c_hls}
+            best_h_win = max(
+                hist_wins,
+                key=lambda hw: len(c_terms & {h["term"] for h in hw[2]}),
+            )
+            h_ws, h_we, h_hls = best_h_win
+
+            c_snip, c_body_start, c_prefix_len = _format_window_snippet(text_cand_str, c_ws, c_we)
+            h_snip, h_body_start, h_prefix_len = _format_window_snippet(text_hist_str, h_ws, h_we)
+
+            def _rebase_highlights(hls: List[Dict[str, Any]], body_start: int, prefix_len: int, snip: str) -> List[Dict[str, Any]]:
+                out: List[Dict[str, Any]] = []
+                seen_spans: set[Tuple[int, int]] = set()
+                for hl in hls:
+                    rel_s = hl["start"] - body_start + prefix_len
+                    rel_e = hl["end"] - body_start + prefix_len
+                    if 0 <= rel_s < rel_e <= len(snip) and (rel_s, rel_e) not in seen_spans:
+                        seen_spans.add((rel_s, rel_e))
+                        out.append({
+                            "start": rel_s,
+                            "end": rel_e,
+                            "text": snip[rel_s:rel_e],
+                            "term": hl["term"],
+                            "contribution": hl["contribution"],
+                            "match_type": hl["match_type"],
+                        })
+                out.sort(key=lambda x: x["start"])
+                return out
+
+            rebased_c = _rebase_highlights(c_hls, c_body_start, c_prefix_len, c_snip)
+            rebased_h = _rebase_highlights(h_hls, h_body_start, h_prefix_len, h_snip)
+            group_terms = list(dict.fromkeys(h["term"] for h in rebased_c + rebased_h))
+
+            snippet_groups.append({
+                "candidate_snippet": c_snip,
+                "historical_snippet": h_snip,
+                "match_type": match_type,
+                "semantic_score": semantic_score,
+                "terms": group_terms,
+                "candidate_highlights": rebased_c,
+                "historical_highlights": rebased_h,
+            })
+
+        # Deduplicate identical snippet pairs
+        seen_pairs: set[Tuple[str, str]] = set()
+        unique_groups: List[Dict[str, Any]] = []
+        for sg in snippet_groups:
+            key = (sg["candidate_snippet"], sg["historical_snippet"])
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                unique_groups.append(sg)
+        return unique_groups
+
+    def _extract_semantic_fallback(
+        self,
+        text_cand_str: str,
+        text_hist_str: str,
+        sim_semantic: float,
+        top_n: int = 2,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Compute sentence/clause-level dense cosine similarity when lexical TF-IDF has 0 matches
+        but semantic similarity is positive, returning aligned Semantic Match snippets.
+        """
+        if self.dense_extractor is None or sim_semantic <= 0.0 or not text_cand_str or not text_hist_str:
+            return [], []
+
+        cand_units = _split_semantic_units(text_cand_str)
+        hist_units = _split_semantic_units(text_hist_str)
+        if not cand_units or not hist_units:
+            return [], []
+
+        self.dense_extractor._lazy_load_model()
+        c_vecs = self.dense_extractor.model.encode(
+            [u[2] for u in cand_units], convert_to_numpy=True, normalize_embeddings=True
+        )
+        h_vecs = self.dense_extractor.model.encode(
+            [u[2] for u in hist_units], convert_to_numpy=True, normalize_embeddings=True
+        )
+        sim_matrix = np.clip(c_vecs @ h_vecs.T, 0.0, 1.0)
+
+        # Pick top non-overlapping unit alignments
+        flat_indices = np.argsort(sim_matrix, axis=None)[::-1]
+        used_c: set[int] = set()
+        used_h: set[int] = set()
+        merged_terms: List[Dict[str, Any]] = []
+        best_score = float(np.max(sim_matrix))
+
+        for flat_idx in flat_indices:
+            ci, hi = divmod(int(flat_idx), len(hist_units))
+            score = float(sim_matrix[ci, hi])
+            if ci in used_c or hi in used_h:
+                continue
+            if merged_terms and score < 0.20:
+                break
+            if score <= 0.05 and merged_terms:
+                break
+            used_c.add(ci)
+            used_h.add(hi)
+
+            c_start, c_end, c_txt = cand_units[ci]
+            h_start, h_end, h_txt = hist_units[hi]
+            label = f"Semantic Match ({score:.3f})" if len(merged_terms) == 0 else f"Semantic Match #{len(merged_terms) + 1} ({score:.3f})"
+            merged_terms.append({
+                "term": label,
+                "contribution": round(score, 4),
+                "match_type": "semantic",
+                "candidate_spans": [{"start": c_start, "end": c_end, "text": c_txt}],
+                "historical_spans": [{"start": h_start, "end": h_end, "text": h_txt}],
+            })
+            if len(merged_terms) >= top_n:
+                break
+
+        if not merged_terms:
+            return [], []
+
+        snippets = self._build_grouped_snippets(
+            text_cand_str=text_cand_str,
+            text_hist_str=text_hist_str,
+            merged_terms=merged_terms,
+            match_type="semantic",
+            semantic_score=round(best_score, 4),
+        )
+        return merged_terms, snippets
+
+    def extract_section_evidence_details(
+        self,
+        sec_name: str,
+        text_candidate: str,
+        text_historical: str,
+        sim_semantic: float = 0.0,
+        top_n: int = 5,
+    ) -> Dict[str, Any]:
+        """
+        Extract complete evidence for a section: merged lexical/synonym phrases,
+        semantic fallback snippets when lexical overlap is 0, and raw texts.
+        """
+        text_cand_str = str(text_candidate or "").strip()
+        text_hist_str = str(text_historical or "").strip()
+
+        if not text_cand_str or not text_hist_str:
+            return {
+                "candidate_text": text_cand_str,
+                "historical_text": text_hist_str,
+                "match_type": "none",
+                "merged_terms": [],
+                "snippets": [],
+                "shared_terms": [],
+                "message": "No informative shared terms identified for this section.",
+            }
+
+        merged_terms, legacy_shared, snippet_groups = self._collect_lexical_and_synonym_matches(
+            sec_name=sec_name,
+            text_cand_str=text_cand_str,
+            text_hist_str=text_hist_str,
+            top_n=top_n,
+        )
+
+        if merged_terms:
+            return {
+                "candidate_text": text_cand_str,
+                "historical_text": text_hist_str,
+                "match_type": "lexical",
+                "merged_terms": merged_terms,
+                "snippets": snippet_groups,
+                "shared_terms": legacy_shared,
+                "message": "Shared lexical evidence identified.",
+            }
+
+        # Semantic Evidence Fallback when lexical overlap is 0 but semantic similarity > 0
+        sem_terms, sem_snippets = self._extract_semantic_fallback(
+            text_cand_str=text_cand_str,
+            text_hist_str=text_hist_str,
+            sim_semantic=sim_semantic,
+            top_n=2,
+        )
+        if sem_terms:
+            return {
+                "candidate_text": text_cand_str,
+                "historical_text": text_hist_str,
+                "match_type": "semantic",
+                "merged_terms": sem_terms,
+                "snippets": sem_snippets,
+                "shared_terms": [],
+                "message": "Semantic conceptual alignment detected via dense embeddings.",
+            }
+
+        return {
+            "candidate_text": text_cand_str,
+            "historical_text": text_hist_str,
+            "match_type": "none",
+            "merged_terms": [],
+            "snippets": [],
+            "shared_terms": [],
+            "message": "No informative shared terms identified for this section.",
+        }
+
     def extract_shared_terms(
         self,
         sec_name: str,
@@ -250,61 +873,16 @@ class NoveltyExplainer:
         top_n: int = 5
     ) -> List[Dict[str, Any]]:
         """
-        Identify shared informative n-grams using the fitted TF-IDF vectorizer for a section,
-        verifying that every displayed keyword actually appears with whole-word boundaries in the source text.
+        Identify deduplicated, merged shared informative terms verified against both source texts.
         """
-        if not text_candidate or not text_historical:
-            return []
-
-        text_cand_str = str(text_candidate).strip()
-        text_hist_str = str(text_historical).strip()
-        if not text_cand_str or not text_hist_str:
-            return []
-
-        vec: TfidfVectorizer = self.tfidf_extractor.vectorizers.get(sec_name)
-        if vec is None:
-            return []
-
-        # Vectorize both texts with the fitted vocabulary
-        v_cand = vec.transform([text_cand_str]).tocsr()
-        v_hist = vec.transform([text_hist_str]).tocsr()
-
-        # Element-wise product of normalized TF-IDF representations
-        # In cosine similarity: v1 . v2 = sum(v1[k] * v2[k])
-        overlap = v_cand.multiply(v_hist).tocoo()
-        if overlap.nnz == 0:
-            return []
-
-        inv_vocab = {idx: term for term, idx in vec.vocabulary_.items()}
-        shared = []
-
-        cand_lower = text_cand_str.lower()
-        hist_lower = text_hist_str.lower()
-
-        for col_idx, val in zip(overlap.col, overlap.data):
-            term = inv_vocab.get(col_idx)
-            if not term:
-                continue
-            if not is_informative_term(term):
-                continue
-            term_lower = term.lower()
-            # Strict verification: must physically appear with word boundaries in both source texts
-            cand_pattern = rf"(?<!\w){re.escape(term_lower)}(?!\w)"
-            hist_pattern = rf"(?<!\w){re.escape(term_lower)}(?!\w)"
-            if re.search(cand_pattern, cand_lower) and re.search(hist_pattern, hist_lower):
-                cand_snip = extract_snippet(text_cand_str, term)
-                hist_snip = extract_snippet(text_hist_str, term)
-                if cand_snip and hist_snip and verify_snippet(cand_snip, text_cand_str, term) and verify_snippet(hist_snip, text_hist_str, term):
-                    shared.append({
-                        "term": term,
-                        "term_cosine_contribution": round(float(val), 5),
-                        "candidate_snippet": cand_snip,
-                        "historical_snippet": hist_snip
-                    })
-
-        # Sort terms by their contribution to the section's cosine similarity
-        shared.sort(key=lambda x: x["term_cosine_contribution"], reverse=True)
-        return shared[:top_n]
+        details = self.extract_section_evidence_details(
+            sec_name=sec_name,
+            text_candidate=text_candidate,
+            text_historical=text_historical,
+            sim_semantic=0.0,
+            top_n=top_n,
+        )
+        return details["shared_terms"]
 
     def explain_pair(
         self,
@@ -390,20 +968,29 @@ class NoveltyExplainer:
             section_hybrid[sec_name] = round(sim_hybrid_val, 4)
             section_contributions[sec_name] = round(signed_contrib, 4)
 
-            # Keyword and snippet evidence (lexical)
-            shared_terms = self.extract_shared_terms(sec_name, cand_text, hist_text, top_n=top_n_terms)
-            evidence_msg = (
-                "Shared lexical evidence identified."
-                if shared_terms
-                else "No informative shared terms identified for this section."
+            # Deduplicated lexical/synonym evidence + semantic fallback + raw texts
+            ev_details = self.extract_section_evidence_details(
+                sec_name=sec_name,
+                text_candidate=cand_text,
+                text_historical=hist_text,
+                sim_semantic=sim_semantic,
+                top_n=top_n_terms,
             )
+            shared_terms = ev_details["shared_terms"]
+            merged_terms = ev_details["merged_terms"]
+            lexical_count = len(merged_terms) if ev_details["match_type"] == "lexical" else len(shared_terms)
             section_evidence[sec_name] = {
                 "similarity_score": round(effective_sim, 4),
                 "model_weight": round(weight, 4),
                 "signed_contribution": round(signed_contrib, 4),
-                "shared_terms_count": len(shared_terms),
+                "shared_terms_count": lexical_count,
                 "shared_terms": shared_terms,
-                "message": evidence_msg
+                "candidate_text": ev_details["candidate_text"],
+                "historical_text": ev_details["historical_text"],
+                "match_type": ev_details["match_type"],
+                "merged_terms": merged_terms,
+                "snippets": ev_details["snippets"],
+                "message": ev_details["message"],
             }
 
         # 2. Additive Reconstruction Check

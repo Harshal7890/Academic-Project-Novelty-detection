@@ -5,6 +5,7 @@ and their XAI evaluation reports using SQLite.
 """
 
 from typing import Dict, List, Any, Optional, Union
+from contextlib import contextmanager
 import sqlite3
 import json
 import re
@@ -14,6 +15,7 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB_PATH = ROOT_DIR / "data" / "proposals.db"
+DEFAULT_LEGACY_USER_ID = "legacy"
 
 # The 8 academic proposal text sections
 SECTION_FIELDS = [
@@ -117,6 +119,16 @@ class DatabaseManager:
         conn.execute("PRAGMA journal_mode = WAL;")
         return conn
 
+    @contextmanager
+    def _managed_connection(self):
+        """Yield a SQLite connection and close it on exit for file-backed DBs."""
+        conn = self.get_connection()
+        try:
+            yield conn
+        finally:
+            if not self._is_memory:
+                conn.close()
+
     def close(self) -> None:
         """Close database resources if active."""
         if self._mem_conn is not None:
@@ -126,59 +138,116 @@ class DatabaseManager:
                 pass
             self._mem_conn = None
 
-    def init_db(self) -> None:
-        """Initialize the database schema if tables do not exist."""
-        with self.get_connection() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS submitted_proposals (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    project_id TEXT UNIQUE NOT NULL,
-                    project_title TEXT NOT NULL,
-                    normalized_title TEXT NOT NULL,
-                    domain TEXT DEFAULT 'General',
-                    abstract TEXT NOT NULL,
-                    problem_statement TEXT NOT NULL,
-                    objectives TEXT NOT NULL,
-                    proposed_methodology TEXT NOT NULL,
-                    dataset TEXT NOT NULL,
-                    algorithm_model TEXT NOT NULL,
-                    technology_tools TEXT NOT NULL,
-                    content_hash TEXT UNIQUE NOT NULL,
-                    max_similarity_score REAL NOT NULL,
-                    raw_similarity_score REAL NOT NULL,
-                    novelty_score_pct REAL NOT NULL,
-                    novelty_assessment_tier TEXT NOT NULL,
-                    top_match_project_id TEXT,
-                    top_match_title TEXT,
-                    evaluation_json TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_project_id ON submitted_proposals(project_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_norm_title ON submitted_proposals(normalized_title);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_content_hash ON submitted_proposals(content_hash);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_created ON submitted_proposals(created_at);")
-            conn.commit()
+    def _create_proposals_table(self, conn: sqlite3.Connection, table_name: str = "submitted_proposals") -> None:
+        """Create the submitted_proposals table with per-user content_hash uniqueness."""
+        conn.execute(f"""
+            CREATE TABLE IF NOT EXISTS {table_name} (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT UNIQUE NOT NULL,
+                user_id TEXT NOT NULL DEFAULT '{DEFAULT_LEGACY_USER_ID}',
+                project_title TEXT NOT NULL,
+                normalized_title TEXT NOT NULL,
+                domain TEXT DEFAULT 'General',
+                abstract TEXT NOT NULL,
+                problem_statement TEXT NOT NULL,
+                objectives TEXT NOT NULL,
+                proposed_methodology TEXT NOT NULL,
+                dataset TEXT NOT NULL,
+                algorithm_model TEXT NOT NULL,
+                technology_tools TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                max_similarity_score REAL NOT NULL,
+                raw_similarity_score REAL NOT NULL,
+                novelty_score_pct REAL NOT NULL,
+                novelty_assessment_tier TEXT NOT NULL,
+                top_match_project_id TEXT,
+                top_match_title TEXT,
+                evaluation_json TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_id, content_hash)
+            );
+        """)
 
-    def check_duplicate(self, proposal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _migrate_legacy_schema_if_needed(self, conn: sqlite3.Connection) -> None:
         """
-        Check if a proposal duplicates an existing record based on:
-        1. Exact project_id match (if a custom ID is specified)
-        2. Exact content_hash match (identical 8 sections)
-        3. Normalized title match (when title has >= 4 alphanumeric chars)
-        
+        Safely migrate pre-auth submitted_proposals table (without user_id)
+        to per-user scoping with UNIQUE(user_id, content_hash).
+        """
+        cursor = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='submitted_proposals';"
+        )
+        if cursor.fetchone() is None:
+            return
+
+        col_cursor = conn.execute("PRAGMA table_info(submitted_proposals);")
+        columns = {row["name"] for row in col_cursor.fetchall()}
+        if "user_id" in columns:
+            return
+
+        temp_table = "submitted_proposals_migrated"
+        conn.execute(f"DROP TABLE IF EXISTS {temp_table};")
+        self._create_proposals_table(conn, table_name=temp_table)
+        conn.execute(
+            f"""
+            INSERT INTO {temp_table} (
+                id, project_id, user_id, project_title, normalized_title, domain,
+                abstract, problem_statement, objectives, proposed_methodology,
+                dataset, algorithm_model, technology_tools, content_hash,
+                max_similarity_score, raw_similarity_score, novelty_score_pct,
+                novelty_assessment_tier, top_match_project_id, top_match_title,
+                evaluation_json, created_at
+            )
+            SELECT
+                id, project_id, ?, project_title, normalized_title, domain,
+                abstract, problem_statement, objectives, proposed_methodology,
+                dataset, algorithm_model, technology_tools, content_hash,
+                max_similarity_score, raw_similarity_score, novelty_score_pct,
+                novelty_assessment_tier, top_match_project_id, top_match_title,
+                evaluation_json, created_at
+            FROM submitted_proposals;
+            """,
+            (DEFAULT_LEGACY_USER_ID,),
+        )
+        conn.execute("DROP TABLE submitted_proposals;")
+        conn.execute(f"ALTER TABLE {temp_table} RENAME TO submitted_proposals;")
+
+    def init_db(self) -> None:
+        """Initialize the database schema if tables do not exist and run safe migrations."""
+        with self._managed_connection() as conn:
+            with conn:
+                self._migrate_legacy_schema_if_needed(conn)
+                self._create_proposals_table(conn)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_project_id ON submitted_proposals(project_id);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_user_id ON submitted_proposals(user_id);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_norm_title ON submitted_proposals(normalized_title);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_user_title ON submitted_proposals(user_id, normalized_title);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_content_hash ON submitted_proposals(content_hash);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_created ON submitted_proposals(created_at);")
+
+    def check_duplicate(
+        self,
+        proposal_data: Dict[str, Any],
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Check if a proposal duplicates an existing record for the given user_id based on:
+        1. Exact content_hash match (identical 8 sections within user scope)
+        2. Normalized title match (within user scope when title has >= 4 alphanumeric chars)
+        3. Exact project_id match globally (if a custom ID is specified)
+
         Returns None if unique, or a dict describing the duplicate if found.
         """
+        effective_user_id = (user_id or "").strip() or DEFAULT_LEGACY_USER_ID
         content_hash = compute_content_hash(proposal_data)
         title = extract_section_value(proposal_data, "project_title")
         norm_title = normalize_title(title)
         custom_id = str(proposal_data.get("project_id", "")).strip()
 
-        with self.get_connection() as conn:
-            # 1. Content Hash Check (exact content match)
+        with self._managed_connection() as conn:
+            # 1. Content Hash Check (per-user exact content match)
             cursor = conn.execute(
-                "SELECT project_id, project_title FROM submitted_proposals WHERE content_hash = ? LIMIT 1;",
-                (content_hash,)
+                "SELECT project_id, project_title FROM submitted_proposals WHERE user_id = ? AND content_hash = ? LIMIT 1;",
+                (effective_user_id, content_hash)
             )
             row = cursor.fetchone()
             if row:
@@ -189,11 +258,11 @@ class DatabaseManager:
                     "existing_title": row["project_title"]
                 }
 
-            # 2. Normalized Title Check
+            # 2. Normalized Title Check (per-user)
             if len(norm_title) >= 4:
                 cursor = conn.execute(
-                    "SELECT project_id, project_title FROM submitted_proposals WHERE normalized_title = ? LIMIT 1;",
-                    (norm_title,)
+                    "SELECT project_id, project_title FROM submitted_proposals WHERE user_id = ? AND normalized_title = ? LIMIT 1;",
+                    (effective_user_id, norm_title)
                 )
                 row = cursor.fetchone()
                 if row:
@@ -204,7 +273,7 @@ class DatabaseManager:
                         "existing_title": row["project_title"]
                     }
 
-            # 3. Explicit Project ID collision (if specified and not 'NEW_PROPOSAL')
+            # 3. Explicit Project ID collision (globally unique)
             if custom_id and custom_id.upper() not in {"NEW_PROPOSAL", "UNKNOWN", "NONE", ""}:
                 cursor = conn.execute(
                     "SELECT project_id, project_title FROM submitted_proposals WHERE UPPER(project_id) = UPPER(?) LIMIT 1;",
@@ -238,21 +307,23 @@ class DatabaseManager:
     def save_proposal(
         self,
         proposal_data: Dict[str, Any],
-        evaluation_report: Dict[str, Any]
+        evaluation_report: Dict[str, Any],
+        user_id: Optional[str] = None,
     ) -> str:
         """
-        Save a proposal and its XAI evaluation report into SQLite.
+        Save a proposal and its XAI evaluation report into SQLite scoped by user_id.
         
         Args:
             proposal_data: Dictionary containing the 8 proposal sections and optional domain/title.
             evaluation_report: Structured dictionary output from NoveltyExplainer.
+            user_id: Authenticated Clerk user ID (defaults to DEFAULT_LEGACY_USER_ID if omitted).
             
         Returns:
             The assigned unique project_id.
             
         Raises:
             ValueError: If required sections or reports are missing.
-            DuplicateProposalError: If the proposal duplicates an existing record.
+            DuplicateProposalError: If the proposal duplicates an existing record for this user.
             StorageError: If database operations fail.
         """
         if not proposal_data or not isinstance(proposal_data, dict):
@@ -260,8 +331,10 @@ class DatabaseManager:
         if not evaluation_report or not isinstance(evaluation_report, dict):
             raise ValueError("evaluation_report must be a non-empty dictionary.")
 
+        effective_user_id = (user_id or "").strip() or DEFAULT_LEGACY_USER_ID
+
         # Check for duplicates before transaction
-        dup_info = self.check_duplicate(proposal_data)
+        dup_info = self.check_duplicate(proposal_data, user_id=effective_user_id)
         if dup_info:
             raise DuplicateProposalError(
                 message=dup_info["reason"],
@@ -322,6 +395,7 @@ class DatabaseManager:
                 cursor = conn.execute("""
                     INSERT INTO submitted_proposals (
                         project_id,
+                        user_id,
                         project_title,
                         normalized_title,
                         domain,
@@ -340,9 +414,10 @@ class DatabaseManager:
                         top_match_project_id,
                         top_match_title,
                         evaluation_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """, (
                     project_id,
+                    effective_user_id,
                     title,
                     norm_title,
                     domain,
@@ -390,15 +465,24 @@ class DatabaseManager:
             if not self._is_memory:
                 conn.close()
 
-    def list_proposals(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+    def list_proposals(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        user_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """
-        List saved proposals ordered by newest first.
+        List saved proposals ordered by newest first, optionally scoped to user_id.
         Returns summary metadata without the large evaluation_json payload.
         """
-        query = """
+        where_clause = "WHERE user_id = ?" if user_id is not None else ""
+        params: tuple[Any, ...] = (user_id, limit, offset) if user_id is not None else (limit, offset)
+
+        query = f"""
             SELECT
                 id,
                 project_id,
+                user_id,
                 project_title,
                 domain,
                 max_similarity_score,
@@ -409,38 +493,59 @@ class DatabaseManager:
                 top_match_title,
                 created_at
             FROM submitted_proposals
+            {where_clause}
             ORDER BY created_at DESC, id DESC
             LIMIT ? OFFSET ?;
         """
-        with self.get_connection() as conn:
-            cursor = conn.execute(query, (limit, offset))
+        with self._managed_connection() as conn:
+            cursor = conn.execute(query, params)
             rows = cursor.fetchall()
             return [dict(row) for row in rows]
 
-    def count_proposals(self) -> int:
-        """Return total number of submitted proposals in the database."""
-        with self.get_connection() as conn:
-            cursor = conn.execute("SELECT COUNT(*) AS total FROM submitted_proposals;")
+    def count_proposals(self, user_id: Optional[str] = None) -> int:
+        """Return total number of submitted proposals (optionally scoped to user_id)."""
+        with self._managed_connection() as conn:
+            if user_id is not None:
+                cursor = conn.execute(
+                    "SELECT COUNT(*) AS total FROM submitted_proposals WHERE user_id = ?;",
+                    (user_id,),
+                )
+            else:
+                cursor = conn.execute("SELECT COUNT(*) AS total FROM submitted_proposals;")
             return int(cursor.fetchone()["total"])
 
-    def get_proposal_by_id(self, project_id: Union[str, int]) -> Optional[Dict[str, Any]]:
+    def get_proposal_by_id(
+        self,
+        project_id: Union[str, int],
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Retrieve a single proposal by project_id or numeric primary key id,
-        including all sections, metrics, and deserialized evaluation report.
+        optionally restricted to user_id, including all sections and evaluation report.
         """
         if not project_id:
             return None
 
-        query = """
-            SELECT * FROM submitted_proposals
-            WHERE UPPER(project_id) = UPPER(?) OR id = ?
-            LIMIT 1;
-        """
         str_id = str(project_id).strip()
         num_id = int(str_id) if str_id.isdigit() else -1
 
-        with self.get_connection() as conn:
-            cursor = conn.execute(query, (str_id, num_id))
+        if user_id is not None:
+            query = """
+                SELECT * FROM submitted_proposals
+                WHERE (UPPER(project_id) = UPPER(?) OR id = ?) AND user_id = ?
+                LIMIT 1;
+            """
+            params: tuple[Any, ...] = (str_id, num_id, user_id)
+        else:
+            query = """
+                SELECT * FROM submitted_proposals
+                WHERE UPPER(project_id) = UPPER(?) OR id = ?
+                LIMIT 1;
+            """
+            params = (str_id, num_id)
+
+        with self._managed_connection() as conn:
+            cursor = conn.execute(query, params)
             row = cursor.fetchone()
             if not row:
                 return None

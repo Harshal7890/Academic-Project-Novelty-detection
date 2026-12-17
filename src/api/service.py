@@ -73,8 +73,8 @@ class NoveltyService:
         self.dense_path = Path(dense_path) if dense_path is not None else DEFAULT_DENSE_PATH
         self.candidate_path = Path(candidate_path) if candidate_path is not None else DEFAULT_CANDIDATE_PATH
 
-        # 1. Resolve scoring mode (default: 'tfidf')
-        env_mode = os.environ.get("NOVELTY_SCORING_MODE", "tfidf")
+        # 1. Resolve scoring mode (default: 'tuned_hybrid')
+        env_mode = os.environ.get("NOVELTY_SCORING_MODE", "tuned_hybrid")
         mode_raw = scoring_mode if scoring_mode is not None else env_mode
         mode_clean = str(mode_raw).strip().lower()
         if mode_clean in {"tuned", "tuned_hybrid"}:

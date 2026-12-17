@@ -8,10 +8,15 @@ from typing import Dict, List, Any, Optional
 from datetime import datetime
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends, HTTPException, Query, status
+from fastapi import FastAPI, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from src.api.auth import (
+    ClerkUser,
+    get_current_user,
+    get_optional_current_user,
+)
 from src.api.schemas import (
     ProposalInput,
     HealthResponse,
@@ -22,8 +27,10 @@ from src.api.schemas import (
     ProposalSummaryItem,
     ExplainProposalRequest,
     ExplainProposalResponse,
+    ParsePDFResponse,
 )
 from src.api.service import NoveltyService, get_novelty_service
+from src.utils.pdf_parser import PDFParseError, parse_proposal_pdf
 from src.explainability.groq_explainer import (
     GroqExplainer,
     get_groq_explainer,
@@ -39,6 +46,9 @@ from src.storage.db import (
     StorageError,
     normalize_title,
 )
+
+
+MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
 def get_db() -> DatabaseManager:
@@ -93,14 +103,15 @@ async def storage_error_exception_handler(request, exc: StorageError):
 @app.get("/api/health", response_model=HealthResponse, tags=["Health"])
 def get_health(
     service: NoveltyService = Depends(get_novelty_service),
-    db: DatabaseManager = Depends(get_db)
+    db: DatabaseManager = Depends(get_db),
+    current_user: Optional[ClerkUser] = Depends(get_optional_current_user),
 ):
     """
     Check API health and report reference corpus size vs. submitted user proposals count,
     including the active scoring mode and configured hybrid alpha.
     """
     ref_count = service.reference_corpus_size
-    sub_count = db.count_proposals()
+    sub_count = db.count_proposals(user_id=current_user.user_id) if current_user else 0
     return HealthResponse(
         status="healthy",
         reference_corpus_size=ref_count,
@@ -118,12 +129,61 @@ def get_health(
     )
 
 
+@app.post("/api/parse-pdf", response_model=ParsePDFResponse, tags=["Proposal Parsing"])
+async def parse_pdf_proposal_endpoint(
+    file: UploadFile = File(..., description="Academic project proposal PDF (max 10 MB)"),
+    explainer: GroqExplainer = Depends(get_groq_explainer),
+    current_user: ClerkUser = Depends(get_current_user),
+):
+    """
+    Extract structured sections from an uploaded PDF proposal into the 8 canonical fields.
+    Validates .pdf extension and maximum 10 MB file size.
+    """
+    filename = (file.filename or "").strip()
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file type. Only .pdf files are supported.",
+        )
+
+    # Read up to MAX_PDF_SIZE_BYTES + 1 to enforce size limit without unbounded buffering
+    pdf_bytes = await file.read(MAX_PDF_SIZE_BYTES + 1)
+    if not pdf_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded PDF file is empty.",
+        )
+    if len(pdf_bytes) > MAX_PDF_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="PDF file exceeds the maximum allowed size of 10 MB.",
+        )
+
+    try:
+        parsed = await parse_proposal_pdf(pdf_bytes, explainer=explainer)
+        return ParsePDFResponse(
+            filename=filename,
+            **parsed,
+        )
+    except PDFParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"An unexpected error occurred while parsing the PDF: {exc}",
+        )
+
+
 @app.post("/api/score", response_model=ProposalEvaluationResponse, tags=["Evaluation"])
 def score_proposal(
     proposal: ProposalInput,
     mode: Optional[str] = Query(None, description="Optional override for scoring mode: 'tfidf', 'hybrid', or 'tuned_hybrid'"),
     alpha: Optional[float] = Query(None, description="Optional override for hybrid alpha between 0.0 and 1.0"),
-    service: NoveltyService = Depends(get_novelty_service)
+    service: NoveltyService = Depends(get_novelty_service),
+    current_user: ClerkUser = Depends(get_current_user),
 ):
     """
     Evaluate a candidate academic proposal against the historical reference corpus.
@@ -160,7 +220,8 @@ def score_proposal(
 @app.post("/api/explain", response_model=ExplainProposalResponse, tags=["Explainability"])
 async def explain_proposal_with_ai(
     request: ExplainProposalRequest,
-    explainer: GroqExplainer = Depends(get_groq_explainer)
+    explainer: GroqExplainer = Depends(get_groq_explainer),
+    current_user: ClerkUser = Depends(get_current_user),
 ):
     """
     Generate an on-demand Groq-powered academic Explainable AI (XAI) report
@@ -215,7 +276,8 @@ async def explain_proposal_with_ai(
 @app.post("/api/save", response_model=SaveProposalResponse, status_code=status.HTTP_201_CREATED, tags=["Proposals"])
 def save_proposal(
     request: SaveProposalRequest,
-    db: DatabaseManager = Depends(get_db)
+    db: DatabaseManager = Depends(get_db),
+    current_user: ClerkUser = Depends(get_current_user),
 ):
     """
     Save a previously evaluated proposal and its verified XAI report into SQLite.
@@ -248,9 +310,10 @@ def save_proposal(
     try:
         project_id = db.save_proposal(
             proposal_data=proposal_data,
-            evaluation_report=evaluation_report
+            evaluation_report=evaluation_report,
+            user_id=current_user.user_id,
         )
-        saved_record = db.get_proposal_by_id(project_id)
+        saved_record = db.get_proposal_by_id(project_id, user_id=current_user.user_id)
         if not saved_record:
             raise HTTPException(status_code=500, detail="Proposal saved but could not be retrieved.")
 
@@ -279,13 +342,14 @@ def save_proposal(
 def list_proposals(
     limit: int = Query(50, ge=1, le=200, description="Number of proposals to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
-    db: DatabaseManager = Depends(get_db)
+    db: DatabaseManager = Depends(get_db),
+    current_user: ClerkUser = Depends(get_current_user),
 ):
     """
-    List previously submitted proposals, newest first, with pagination and summary metrics.
+    List previously submitted proposals for the authenticated user, newest first, with pagination.
     """
-    rows = db.list_proposals(limit=limit, offset=offset)
-    total = db.count_proposals()
+    rows = db.list_proposals(limit=limit, offset=offset, user_id=current_user.user_id)
+    total = db.count_proposals(user_id=current_user.user_id)
 
     summary_items = [
         ProposalSummaryItem(
@@ -315,13 +379,14 @@ def list_proposals(
 @app.get("/api/proposals/{project_id}", tags=["Proposals"])
 def get_proposal_by_id(
     project_id: str,
-    db: DatabaseManager = Depends(get_db)
+    db: DatabaseManager = Depends(get_db),
+    current_user: ClerkUser = Depends(get_current_user),
 ):
     """
-    Retrieve one saved proposal and its complete XAI evaluation report.
-    Returns HTTP 404 if not found.
+    Retrieve one saved proposal belonging to the authenticated user and its complete XAI report.
+    Returns HTTP 404 if not found or owned by another user.
     """
-    record = db.get_proposal_by_id(project_id)
+    record = db.get_proposal_by_id(project_id, user_id=current_user.user_id)
     if not record:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

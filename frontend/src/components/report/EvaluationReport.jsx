@@ -3,7 +3,6 @@ import {
   Save,
   CheckCircle2,
   AlertTriangle,
-  ExternalLink,
   ShieldAlert,
   Layers,
   Database,
@@ -17,7 +16,7 @@ import { NoveltyGauge } from './NoveltyGauge';
 import { SectionCharts } from './SectionCharts';
 import { SimilarProjectCard } from './SimilarProjectCard';
 import { AIExplanationPanel } from './AIExplanationPanel';
-import { formatPercent, formatScore, formatDate, getTierBadgeProps } from '../../utils/formatters';
+import { formatPercent } from '../../utils/formatters';
 
 export function EvaluationReport({
   report,
@@ -30,11 +29,15 @@ export function EvaluationReport({
   onViewInHistory,
   onReevaluate,
 }) {
+  const [aiExplanation, setAiExplanation] = useState(null);
+
   if (!report) return null;
 
   const topMatches = report.top_matches || [];
   const topMatch = topMatches.length > 0 ? topMatches[0] : null;
-  const tierProps = getTierBadgeProps(report.novelty_assessment_tier);
+  const closestSimilarityPct = topMatch
+    ? Math.max(0, Math.min(100, 100 - (topMatch.novelty_score_pct ?? 100)))
+    : 0;
 
   return (
     <div className="space-y-8 animate-fadeIn">
@@ -52,7 +55,6 @@ export function EvaluationReport({
             </p>
             <p className="text-xs text-amber-800 pt-1">
               Evaluated against {report.corpus_size_evaluated || 600} reference research initiatives.
-              The novelty score is mathematically formulated as (1 - max similarity) × 100%.
             </p>
           </div>
         </div>
@@ -67,57 +69,31 @@ export function EvaluationReport({
           />
         </div>
 
-        {/* Core Metric Cards */}
+        {/* High-Level User-Friendly Metric Cards */}
         <div className="flex flex-col justify-between gap-3">
           <Card className="flex-1 flex flex-col justify-center">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Maximum Historical Similarity
-            </span>
-            <div className="mt-2 text-2xl font-black font-mono text-slate-900">
-              {formatScore(report.max_similarity_score)}
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              Top match ID:{' '}
-              <strong className="text-indigo-600 font-mono">
-                {topMatch?.historical_project_id || 'N/A'}
-              </strong>
-            </p>
-          </Card>
-
-          <Card className="flex-1 flex flex-col justify-center bg-slate-50/70 border-slate-200">
-            <div className="flex items-center justify-between gap-1 mb-1">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Evaluation Model
+                Closest Historical Match
               </span>
-              {report.scoring_mode === 'tuned_hybrid' ? (
-                <Badge variant="indigo" size="sm" dot>
-                  Tuned Hybrid (α={report.hybrid_alpha ?? 0.60})
-                </Badge>
-              ) : report.scoring_mode === 'hybrid' ? (
-                <Badge variant="purple" size="sm">
-                  Hybrid Baseline (α={report.hybrid_alpha ?? 0.50})
-                </Badge>
-              ) : (
-                <Badge variant="neutral" size="sm">
-                  TF-IDF Baseline
+              {topMatch && (
+                <Badge variant="indigo" size="sm">
+                  {formatPercent(closestSimilarityPct)} similar
                 </Badge>
               )}
             </div>
-            <div className="text-xs font-mono font-semibold text-slate-800">
-              {report.scoring_mode === 'tuned_hybrid'
-                ? `60% TF-IDF + 40% Dense (α = ${report.hybrid_alpha ?? 0.60})`
-                : report.scoring_mode === 'hybrid'
-                ? `50% TF-IDF + 50% Dense (α = ${report.hybrid_alpha ?? 0.50})`
-                : '100% Lexical TF-IDF'}
+            <div className="mt-2 text-sm font-bold text-slate-900 line-clamp-2">
+              {topMatch?.historical_project_title || 'No reference match found'}
             </div>
-            {report.scoring_formula && (
-              <div className="text-[10px] text-slate-500 font-mono mt-1 line-clamp-1" title={report.scoring_formula}>
-                {report.scoring_formula}
-              </div>
+            {topMatch && (
+              <p className="text-xs text-slate-500 mt-1">
+                Reference ID:{' '}
+                <strong className="text-indigo-600 font-mono">
+                  {topMatch.historical_project_id}
+                </strong>{' '}
+                &bull; {topMatch.historical_domain || 'General'}
+              </p>
             )}
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              Version: {report.model_version || '1.0'}
-            </div>
           </Card>
 
           <Card className="flex-1 flex flex-col justify-center bg-slate-50/70 border-slate-200">
@@ -127,14 +103,21 @@ export function EvaluationReport({
             <div className="mt-1 text-sm font-bold text-slate-900 line-clamp-2">
               {report.candidate_proposal_title}
             </div>
-            <div className="text-[11px] text-slate-400 mt-1">
+            <div className="text-[11px] text-slate-500 mt-1">
               Domain: {proposalData?.domain || 'General'}
             </div>
           </Card>
         </div>
       </div>
 
-      {/* 3. Save Proposal Action Panel */}
+      {/* 3. Auto-Generated Explainable AI Report (Positioned Near Top) */}
+      <AIExplanationPanel
+        proposalData={proposalData}
+        report={report}
+        onExplanationLoaded={setAiExplanation}
+      />
+
+      {/* 4. Save Proposal Action Panel */}
       <Card className="border-indigo-100 bg-white">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div>
@@ -143,7 +126,7 @@ export function EvaluationReport({
               Save Evaluated Proposal to Database
             </h4>
             <p className="text-xs text-slate-500 mt-0.5">
-              Permanently store the candidate proposal and its explainable AI novelty report in local SQLite storage.
+              Store the candidate proposal and its explainable AI novelty report in your private workspace history.
             </p>
           </div>
 
@@ -200,10 +183,10 @@ export function EvaluationReport({
         )}
       </Card>
 
-      {/* 4. Visualizations: Section Cosine Similarity & Model Contributions */}
+      {/* 5. Visual Section-Level Overlap Overview */}
       {topMatch && <SectionCharts topMatch={topMatch} />}
 
-      {/* 5. Top 5 Similar Historical Projects */}
+      {/* 6. Top 5 Closest Historical Projects */}
       <div className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-3">
           <div>
@@ -212,7 +195,7 @@ export function EvaluationReport({
               Top {topMatches.length} Closest Historical Projects
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Ranked by multi-section similarity learned from the reference corpus.
+              Expand any project below to inspect section overlap status and side-by-side text comparisons.
             </p>
           </div>
           <span className="text-xs text-slate-400 font-mono">
@@ -227,17 +210,11 @@ export function EvaluationReport({
               match={match}
               rank={idx + 1}
               isTopMatch={idx === 0}
+              aiExplanation={idx === 0 ? aiExplanation : null}
             />
           ))}
         </div>
       </div>
-
-      {/* 6. On-Demand Groq-Powered Explainable AI (XAI) Panel */}
-      <AIExplanationPanel
-        proposalData={proposalData}
-        report={report}
-        scoringMode={report.scoring_mode}
-      />
     </div>
   );
 }

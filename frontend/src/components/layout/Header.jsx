@@ -1,5 +1,6 @@
 import React from 'react';
-import { Menu, Database, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Menu, Database, RefreshCw, AlertCircle } from 'lucide-react';
+import { Show, UserButton, useUser } from '@clerk/react';
 import { Badge } from '../ui/Badge';
 
 export function Header({
@@ -11,6 +12,8 @@ export function Header({
   onToggleMobileMenu,
 }) {
   const isHealthy = healthData?.status === 'healthy';
+  const { user } = useUser();
+  const displayName = user?.fullName || user?.primaryEmailAddress?.emailAddress || '';
 
   return (
     <header className="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-8 py-3.5 flex items-center justify-between gap-4 transition-all">
@@ -70,6 +73,18 @@ export function Header({
         >
           <RefreshCw className={`w-4 h-4 ${healthLoading ? 'animate-spin' : ''}`} />
         </button>
+
+        {/* Clerk Authenticated User Profile */}
+        <Show when="signed-in">
+          <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
+            {displayName && (
+              <span className="hidden lg:inline text-xs font-medium text-slate-600 max-w-36 truncate" title={displayName}>
+                {displayName}
+              </span>
+            )}
+            <UserButton />
+          </div>
+        </Show>
       </div>
     </header>
   );

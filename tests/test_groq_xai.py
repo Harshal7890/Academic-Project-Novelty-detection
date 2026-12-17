@@ -18,6 +18,7 @@ from unittest.mock import patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 import json
 
+from src.api.auth import ClerkUser, get_current_user
 from src.api.main import app
 from src.api.service import get_novelty_service
 from src.explainability.groq_explainer import (
@@ -106,6 +107,10 @@ class TestGroqXAI(unittest.TestCase):
         self.mock_explainer = GroqExplainer(api_key="test_mock_groq_key_12345")
         self.mock_explainer.clear_cache()
         set_groq_explainer(self.mock_explainer)
+        app.dependency_overrides[get_current_user] = lambda: ClerkUser(user_id="test_user_groq")
+
+    def tearDown(self):
+        app.dependency_overrides.pop(get_current_user, None)
 
     def test_standard_scoring_does_not_call_groq_or_require_key(self):
         """
